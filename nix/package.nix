@@ -31,7 +31,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "Pulls the files of a Garmin watch on USB into a directory, without duplicates";
     homepage = "https://github.com/menduz/garmin-sync";
-    license = lib.licenses.mit;
+    license = lib.licenses.gpl3Only;
     platforms = lib.platforms.linux;
     mainProgram = "garmin-sync";
   };

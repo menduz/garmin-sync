@@ -127,3 +127,8 @@ machine. `tests/fixtures/` has three FIT files of the
 ride of a fenix 5, the activity of the FIT SDK and a monitoring file.
 `cargo run --example dump FILE` prints the kinds of messages of a FIT file
 and their fields.
+
+## License
+
+GPL-3.0-only, see [LICENSE](LICENSE). The FIT files in `tests/fixtures/`
+come from fitparser and stay under its MIT license.
