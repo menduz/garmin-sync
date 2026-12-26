@@ -13,19 +13,10 @@ pub fn mount_point_of(source: &Path) -> io::Result<Option<PathBuf>> {
     Ok(find_source(&fs::read_to_string(MOUNTINFO)?, source))
 }
 
-/// Whether something is mounted at `path`.
-pub fn is_mount_point(path: &Path) -> io::Result<bool> {
-    Ok(has_mount_point(&fs::read_to_string(MOUNTINFO)?, path))
-}
-
 pub fn find_source(mountinfo: &str, source: &Path) -> Option<PathBuf> {
     mounts(mountinfo)
         .find(|mount| mount.source == source)
         .map(|mount| mount.point)
-}
-
-pub fn has_mount_point(mountinfo: &str, path: &Path) -> bool {
-    mounts(mountinfo).any(|mount| mount.point == path)
 }
 
 struct Mount {
@@ -97,18 +88,6 @@ mod tests {
             Some(PathBuf::from("/run/media/usr/GARMIN DISK"))
         );
         assert_eq!(find_source(SAMPLE, Path::new("/dev/sdc1")), None);
-    }
-
-    #[test]
-    fn a_mount_point() {
-        assert!(has_mount_point(
-            SAMPLE,
-            Path::new("/run/user/1000/garmin-sync/mtp")
-        ));
-        assert!(!has_mount_point(
-            SAMPLE,
-            Path::new("/run/user/1000/garmin-sync")
-        ));
     }
 
     #[test]

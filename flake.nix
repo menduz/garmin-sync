@@ -36,7 +36,9 @@
             rustc
             rustfmt
             clippy
-            jmtpfs
+            pkg-config
+            sqlite
+            libmtp
           ];
         };
       });

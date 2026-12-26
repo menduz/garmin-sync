@@ -1,10 +1,14 @@
 //! The mirror: the copy of the files of the storage of the device into the
-//! destination, by path.
+//! destination, by path. The storage is a `Source`: a directory (a USB disk
+//! that is mounted, or --from) or a device on MTP.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use crate::Result;
 
 /// FAT keeps the time of a file in steps of 2 s.
 pub const MODIFY_WINDOW: Duration = Duration::from_secs(2);
@@ -26,6 +30,9 @@ pub struct Stats {
     pub new: u64,
     pub updated: u64,
     pub unchanged: u64,
+    /// Files read from the device for a comparison that found the same
+    /// content (TimeSet). They are in `unchanged` too.
+    pub compared: u64,
 }
 
 impl Stats {
@@ -34,7 +41,11 @@ impl Stats {
         match outcome {
             Outcome::New => self.new += 1,
             Outcome::Updated => self.updated += 1,
-            Outcome::Unchanged | Outcome::TimeSet => self.unchanged += 1,
+            Outcome::Unchanged => self.unchanged += 1,
+            Outcome::TimeSet => {
+                self.unchanged += 1;
+                self.compared += 1;
+            }
         }
     }
 }
@@ -45,12 +56,14 @@ impl std::ops::AddAssign for Stats {
         self.new += other.new;
         self.updated += other.updated;
         self.unchanged += other.unchanged;
+        self.compared += other.compared;
     }
 }
 
 /// The progress of a copy.
 pub trait Progress {
-    /// The list of the files of the device grows: `files` so far.
+    /// The list of the files of the device grows: `files` so far. The last
+    /// call has the whole list.
     fn listed(&mut self, files: usize);
     /// A file is done: `done` of `total`.
     fn synced(&mut self, done: usize, total: usize, rel: &Path, outcome: Outcome, stats: &Stats);
@@ -62,11 +75,53 @@ pub struct Entry {
     pub rel: PathBuf,
     pub size: u64,
     pub mtime: SystemTime,
+    /// The id of the object on the device (MTP); 0 for a directory.
+    pub id: u32,
+}
+
+/// The storage of a device.
+pub trait Source {
+    /// The files of the storage, sorted by path.
+    fn list(&mut self, progress: &mut dyn Progress) -> Result<Vec<Entry>>;
+    /// Writes the content of `entry` to the file `to` (made or truncated).
+    fn fetch(&mut self, entry: &Entry, to: &Path) -> Result<()>;
+}
+
+/// A storage that is a directory: a USB disk that is mounted, or --from.
+pub struct LocalSource {
+    root: PathBuf,
+}
+
+impl LocalSource {
+    /// The storage at `mount`: the directory with GARMIN (`storage_root`).
+    pub fn new(mount: &Path) -> LocalSource {
+        LocalSource {
+            root: storage_root(mount),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Source for LocalSource {
+    fn list(&mut self, progress: &mut dyn Progress) -> Result<Vec<Entry>> {
+        Ok(list_files(&self.root, progress)?)
+    }
+
+    fn fetch(&mut self, entry: &Entry, to: &Path) -> Result<()> {
+        let src = self.root.join(&entry.rel);
+        let mut from = File::open(&src).map_err(|e| annotate(&src, e))?;
+        let mut file = File::create(to).map_err(|e| annotate(to, e))?;
+        io::copy(&mut from, &mut file).map_err(|e| annotate(&src, e))?;
+        Ok(())
+    }
 }
 
 /// The names that other systems write on a removable disk: not data of the
 /// device.
-fn excluded(name: &str) -> bool {
+pub fn excluded(name: &str) -> bool {
     matches!(
         name,
         "System Volume Information" | ".Spotlight-V100" | ".fseventsd" | ".DS_Store"
@@ -75,7 +130,7 @@ fn excluded(name: &str) -> bool {
 }
 
 /// The directory of the storage that has `GARMIN`: the mount itself, or one
-/// of its directories (jmtpfs shows each storage of the device as a
+/// of its directories (a mount of the device shows each storage as a
 /// directory). Without `GARMIN`, the mount.
 pub fn storage_root(mount: &Path) -> PathBuf {
     if has_garmin_dir(mount) {
@@ -140,6 +195,7 @@ fn walk(
                 rel,
                 size: meta.len(),
                 mtime: meta.modified().map_err(|e| annotate(&path, e))?,
+                id: 0,
             });
             if out.len().is_multiple_of(50) {
                 progress.listed(out.len());
@@ -153,16 +209,14 @@ fn annotate(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-/// Copies the files of `root` into `dest`. Gives the counts.
-pub fn mirror(root: &Path, dest: &Path, progress: &mut dyn Progress) -> io::Result<Stats> {
-    let entries = list_files(root, progress)?;
+/// Copies the files of `source` into `dest`. Gives the counts.
+pub fn mirror(source: &mut dyn Source, dest: &Path, progress: &mut dyn Progress) -> Result<Stats> {
+    let entries = source.list(progress)?;
     progress.listed(entries.len());
     let total = entries.len();
     let mut stats = Stats::default();
     for (i, entry) in entries.iter().enumerate() {
-        let src = root.join(&entry.rel);
-        let dst = dest.join(&entry.rel);
-        let outcome = sync_file(&src, &dst, entry)?;
+        let outcome = sync_entry(source, entry, dest)?;
         stats.add(outcome);
         progress.synced(i + 1, total, &entry.rel, outcome, &stats);
     }
@@ -170,35 +224,67 @@ pub fn mirror(root: &Path, dest: &Path, progress: &mut dyn Progress) -> io::Resu
 }
 
 /// One file. The copy is up to date when it has the size and the time of the
-/// file (a window of 2 s: FAT). With the size and an other time, the content
-/// decides: the same content gets the time of the file, so the next run is
-/// quick, and a duplicate that dedup linked to a file with an other time
-/// stays one file. An other content, or an other size, is copied again.
-pub fn sync_file(src: &Path, dst: &Path, entry: &Entry) -> io::Result<Outcome> {
-    match fs::metadata(dst) {
+/// file (a window of 2 s: FAT): the device is not read. With the size and an
+/// other time, the content decides: the file comes from the device into a
+/// temporary file beside the copy; the same content gives the copy the time
+/// of the file, so the next run is quick, and a duplicate that dedup linked
+/// to a file with an other time stays one file. An other content, or an
+/// other size, replaces the copy.
+pub fn sync_entry(source: &mut dyn Source, entry: &Entry, dest: &Path) -> Result<Outcome> {
+    let dst = dest.join(&entry.rel);
+    match fs::metadata(&dst) {
         Ok(meta) if meta.is_file() => {
-            if meta.len() == entry.size {
-                let mtime = meta.modified().map_err(|e| annotate(dst, e))?;
+            let same_size = meta.len() == entry.size;
+            if same_size {
+                let mtime = meta.modified().map_err(|e| annotate(&dst, e))?;
                 if same_time(mtime, entry.mtime) {
                     return Ok(Outcome::Unchanged);
                 }
-                if same_content(src, dst)? {
-                    set_mtime(dst, entry.mtime)?;
-                    return Ok(Outcome::TimeSet);
-                }
             }
-            copy_file(src, dst, entry.mtime)?;
+            let tmp = fetch_to_part(source, entry, &dst)?;
+            if same_size && same_content(&tmp, &dst)? {
+                fs::remove_file(&tmp).map_err(|e| annotate(&tmp, e))?;
+                set_mtime(&dst, entry.mtime)?;
+                return Ok(Outcome::TimeSet);
+            }
+            fs::rename(&tmp, &dst).map_err(|e| annotate(&dst, e))?;
             Ok(Outcome::Updated)
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{}: not a regular file", dst.display()),
-        )),
+        )
+        .into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            copy_file(src, dst, entry.mtime)?;
+            let tmp = fetch_to_part(source, entry, &dst)?;
+            fs::rename(&tmp, &dst).map_err(|e| annotate(&dst, e))?;
             Ok(Outcome::New)
         }
-        Err(error) => Err(annotate(dst, error)),
+        Err(error) => Err(annotate(&dst, error).into()),
+    }
+}
+
+/// The file `entry` of the device into the temporary file beside `dst`,
+/// with the time of the file and the mode 644. The destination is the old
+/// file or the new one, never a part of it. A failure leaves no temporary
+/// file.
+fn fetch_to_part(source: &mut dyn Source, entry: &Entry, dst: &Path) -> Result<PathBuf> {
+    let dir = dst.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|e| annotate(dir, e))?;
+    let tmp = part_file(dst);
+    let result = (|| -> Result<()> {
+        source.fetch(entry, &tmp)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+            .map_err(|e| annotate(&tmp, e))?;
+        set_mtime(&tmp, entry.mtime)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
     }
 }
 
@@ -240,25 +326,6 @@ fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// A copy through a temporary file beside the destination: the destination
-/// is the old file or the new one, never a part of it.
-fn copy_file(src: &Path, dst: &Path, mtime: SystemTime) -> io::Result<()> {
-    let dir = dst.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| annotate(dir, e))?;
-    let tmp = part_file(dst);
-    let result = (|| {
-        let mut from = File::open(src).map_err(|e| annotate(src, e))?;
-        let mut to = File::create(&tmp).map_err(|e| annotate(&tmp, e))?;
-        io::copy(&mut from, &mut to).map_err(|e| annotate(src, e))?;
-        to.set_modified(mtime).map_err(|e| annotate(&tmp, e))?;
-        fs::rename(&tmp, dst).map_err(|e| annotate(dst, e))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 /// The temporary file of a copy of `dst`, in its directory.
 pub fn part_file(dst: &Path) -> PathBuf {
     let dir = dst.parent().unwrap_or(Path::new("."));
@@ -287,7 +354,7 @@ mod tests {
         fn synced(&mut self, _: usize, _: usize, _: &Path, _: Outcome, _: &Stats) {}
     }
 
-    /// A watch as jmtpfs shows it: the storage "Primary" with GARMIN, and
+    /// A watch as a mount shows it: the storage "Primary" with GARMIN, and
     /// some junk of other systems.
     fn watch(t: &TempDir) -> PathBuf {
         let root = t.join("mtp/Primary");
@@ -314,15 +381,22 @@ mod tests {
             new,
             updated,
             unchanged,
+            compared: 0,
         }
+    }
+
+    fn source(root: &Path) -> LocalSource {
+        LocalSource::new(root)
     }
 
     #[test]
     fn storage_root_is_the_directory_with_garmin() {
         let t = TempDir::new("root");
         let root = watch(&t);
-        // One level down (jmtpfs), the mount itself (a disk), and no GARMIN.
+        // One level down (a mount of MTP), the mount itself (a disk), and no
+        // GARMIN.
         assert_eq!(storage_root(&t.join("mtp")), root);
+        assert_eq!(source(&t.join("mtp")).root(), root);
         assert_eq!(storage_root(&root), root);
         fs::create_dir_all(t.join("empty")).unwrap();
         assert_eq!(storage_root(&t.join("empty")), t.join("empty"));
@@ -332,7 +406,7 @@ mod tests {
     fn the_list_has_the_files_without_the_junk_sorted() {
         let t = TempDir::new("list");
         let root = watch(&t);
-        let entries = list_files(&root, &mut Quiet).unwrap();
+        let entries = source(&root).list(&mut Quiet).unwrap();
         let rels: Vec<&Path> = entries.iter().map(|e| e.rel.as_path()).collect();
         assert_eq!(
             rels,
@@ -352,7 +426,7 @@ mod tests {
         let root = watch(&t);
         let dest = t.join("dest");
         assert_eq!(
-            mirror(&root, &dest, &mut Quiet).unwrap(),
+            mirror(&mut source(&root), &dest, &mut Quiet).unwrap(),
             counts(3, 3, 0, 0)
         );
         assert_eq!(
@@ -363,13 +437,21 @@ mod tests {
             testutil::mtime(&dest.join("GARMIN/Monitor/M1.FIT")),
             testutil::time(3_000)
         );
+        assert_eq!(
+            fs::metadata(dest.join("GARMIN/Monitor/M1.FIT"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
         assert!(!dest.join("System Volume Information").exists());
         assert!(!dest.join("GARMIN/._junk").exists());
         assert!(!dest.join(".Trash-1000").exists());
         assert!(!part_file(&dest.join("GARMIN/Monitor/M1.FIT")).exists());
         // The second run has nothing to copy.
         assert_eq!(
-            mirror(&root, &dest, &mut Quiet).unwrap(),
+            mirror(&mut source(&root), &dest, &mut Quiet).unwrap(),
             counts(3, 0, 0, 3)
         );
     }
@@ -379,7 +461,7 @@ mod tests {
         let t = TempDir::new("changed");
         let root = watch(&t);
         let dest = t.join("dest");
-        mirror(&root, &dest, &mut Quiet).unwrap();
+        mirror(&mut source(&root), &dest, &mut Quiet).unwrap();
 
         // The monitoring file of the day grows; a new settings file.
         testutil::write(
@@ -389,7 +471,7 @@ mod tests {
         );
         testutil::write(&root.join("GARMIN/Settings.fit"), b"settings A!", 5_000);
         assert_eq!(
-            mirror(&root, &dest, &mut Quiet).unwrap(),
+            mirror(&mut source(&root), &dest, &mut Quiet).unwrap(),
             counts(4, 1, 1, 2)
         );
         assert_eq!(
@@ -400,7 +482,7 @@ mod tests {
         // The same size, an other content, an other time.
         testutil::write(&root.join("GARMIN/Settings.fit"), b"settings B!", 5_010);
         assert_eq!(
-            mirror(&root, &dest, &mut Quiet).unwrap(),
+            mirror(&mut source(&root), &dest, &mut Quiet).unwrap(),
             counts(4, 0, 1, 3)
         );
         assert_eq!(
@@ -415,7 +497,7 @@ mod tests {
         // A time inside the window of FAT: the file is up to date.
         testutil::set_time(&root.join("GARMIN/Settings.fit"), 5_011);
         assert_eq!(
-            mirror(&root, &dest, &mut Quiet).unwrap(),
+            mirror(&mut source(&root), &dest, &mut Quiet).unwrap(),
             counts(4, 0, 0, 4)
         );
     }
@@ -425,7 +507,7 @@ mod tests {
         let t = TempDir::new("time");
         let root = watch(&t);
         let dest = t.join("dest");
-        mirror(&root, &dest, &mut Quiet).unwrap();
+        mirror(&mut source(&root), &dest, &mut Quiet).unwrap();
 
         // The device has a copy of an activity under an other name, 2 h
         // later. The copy came in a run before, and dedup linked it to the
@@ -444,8 +526,9 @@ mod tests {
             rel: PathBuf::from("GARMIN/Activity/COPY0001.FIT"),
             size: 12,
             mtime: testutil::time(8_200),
+            id: 0,
         };
-        let outcome = sync_file(&copy, &dest.join("GARMIN/Activity/COPY0001.FIT"), &entry).unwrap();
+        let outcome = sync_entry(&mut source(&root), &entry, &dest).unwrap();
         assert_eq!(outcome, Outcome::TimeSet);
         assert_eq!(
             testutil::nlink(&dest.join("GARMIN/Activity/COPY0001.FIT")),
@@ -455,16 +538,27 @@ mod tests {
             testutil::mtime(&dest.join("GARMIN/Activity/COPY0001.FIT")),
             testutil::time(8_200)
         );
-        // A whole run counts it as unchanged, and copies nothing.
+        assert!(!part_file(&dest.join("GARMIN/Activity/COPY0001.FIT")).exists());
+        // A whole run copies nothing: the original now has the time of the
+        // copy (one file), so it is the one compared, and gets its time back.
         testutil::set_time(&copy, 1_000);
+        let stats = mirror(&mut source(&root), &dest, &mut Quiet).unwrap();
         assert_eq!(
-            mirror(&root, &dest, &mut Quiet).unwrap(),
-            counts(4, 0, 0, 4)
+            (stats.compared, stats.unchanged, stats.updated, stats.new),
+            (1, 4, 0, 0)
+        );
+        assert_eq!(
+            testutil::mtime(&dest.join("GARMIN/Activity/COPY0001.FIT")),
+            testutil::time(1_000)
         );
         assert_eq!(
             testutil::nlink(&dest.join("GARMIN/Activity/COPY0001.FIT")),
             2
         );
+        // A compared file counts.
+        testutil::set_time(&copy, 1_000 + 7_200);
+        let stats = mirror(&mut source(&root), &dest, &mut Quiet).unwrap();
+        assert_eq!((stats.compared, stats.unchanged, stats.updated), (1, 4, 0));
     }
 
     #[test]
@@ -472,13 +566,14 @@ mod tests {
         let t = TempDir::new("failed");
         let dest = t.join("dest");
         let entry = Entry {
-            rel: PathBuf::from("x.fit"),
+            rel: PathBuf::from("missing.fit"),
             size: 1,
             mtime: testutil::time(1),
+            id: 0,
         };
-        let error = sync_file(&t.join("missing.fit"), &dest.join("x.fit"), &entry).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(!dest.join("x.fit").exists());
-        assert!(!part_file(&dest.join("x.fit")).exists());
+        let error = sync_entry(&mut source(t.path()), &entry, &dest).unwrap_err();
+        assert!(error.to_string().contains("missing.fit"), "{error}");
+        assert!(!dest.join("missing.fit").exists());
+        assert!(!part_file(&dest.join("missing.fit")).exists());
     }
 }

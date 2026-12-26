@@ -1,8 +1,9 @@
 {
   lib,
   rustPlatform,
-  makeWrapper,
-  jmtpfs,
+  pkg-config,
+  sqlite,
+  libmtp,
 }:
 rustPlatform.buildRustPackage {
   pname = "garmin-sync";
@@ -14,17 +15,18 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../src
+      ../tests
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ makeWrapper ];
-
-  # jmtpfs mounts a watch in MTP mode. Its libfuse runs the setuid
-  # fusermount of NixOS (/run/wrappers/bin) by itself.
-  postInstall = ''
-    wrapProgram $out/bin/garmin-sync --prefix PATH : ${lib.makeBinPath [ jmtpfs ]}
-  '';
+  nativeBuildInputs = [ pkg-config ];
+  # SQLite: the database of the activities and the samples. libmtp: a watch
+  # in MTP mode. Both the libraries of the system, through pkg-config.
+  buildInputs = [
+    sqlite
+    libmtp
+  ];
 
   meta = {
     description = "Pulls the files of a Garmin watch on USB into a directory, without duplicates";
