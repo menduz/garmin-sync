@@ -1,0 +1,11 @@
+[package]
+name = "garmin-sync"
+version = "0.1.0"
+edition = "2021"
+description = "Pulls the files of a Garmin watch on USB into a directory, without duplicates"
+license = "MIT"
+repository = "https://github.com/menduz/garmin-sync"
+
+[dependencies]
+sha2 = "0.10"
+zbus = "5"
